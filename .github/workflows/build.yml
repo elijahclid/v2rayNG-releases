@@ -1,0 +1,119 @@
+name: Build v2rayNG Android
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (e.g. v1.0.0). Leave empty for artifacts only.'
+        required: false
+        type: string
+  schedule:
+    - cron: '0 3 * * 1'  # Weekly Monday 03:00 UTC
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: 2dust/v2rayNG
+  UPSTREAM_BRANCH: master
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout upstream v2rayNG
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_BRANCH }}
+          submodules: 'recursive'
+          fetch-depth: 0
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          log-accepted-android-sdk-licenses: false
+          cmdline-tools-version: '11076708'
+          packages: 'platforms;android-35 build-tools;35.0.0 platform-tools'
+
+      - name: Install NDK
+        run: |
+          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+            --channel=0 \
+            --install "ndk;27.0.12077973"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> $GITHUB_ENV
+
+      - name: Cache libhevtun
+        id: cache-libhevtun
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/libs
+          key: libhevtun-${{ runner.os }}-ndk27-${{ hashFiles('.git/modules/hev-socks5-tunnel/HEAD') }}-${{ hashFiles('compile-hevtun.sh') }}
+
+      - name: Build libhevtun
+        if: steps.cache-libhevtun.outputs.cache-hit != 'true'
+        run: bash compile-hevtun.sh
+
+      - name: Copy libhevtun
+        run: cp -r ${{ github.workspace }}/libs ${{ github.workspace }}/V2rayNG/app
+
+      - name: Get libv2ray tag
+        run: |
+          pushd AndroidLibXrayLite
+          echo "CURRENT_TAG=$(git describe --tags --abbrev=0)" >> $GITHUB_ENV
+          popd
+
+      - name: Download libv2ray
+        uses: robinraju/release-downloader@v1.12
+        with:
+          repository: 2dust/AndroidLibXrayLite
+          tag: ${{ env.CURRENT_TAG }}
+          fileName: 'libv2ray.aar'
+          out-file-path: V2rayNG/app/libs/
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Build release APKs
+        run: |
+          cd V2rayNG
+          echo "sdk.dir=${ANDROID_HOME}" > local.properties
+          chmod 755 gradlew
+          ./gradlew assembleFdroidRelease
+
+      - name: Collect and rename APKs
+        run: |
+          mkdir -p ${{ github.workspace }}/output
+          find V2rayNG/app/build/outputs/apk -name '*.apk' | while read apk; do
+            base=$(basename "$apk")
+            cp "$apk" "${{ github.workspace }}/output/$base"
+          done
+          ls -lh ${{ github.workspace }}/output/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2rayNG-apks
+          path: ${{ github.workspace }}/output/*.apk
+          if-no-files-found: error
+
+      - name: Create Release with APKs
+        if: github.event.inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag }}
+          name: "v2rayNG ${{ github.event.inputs.release_tag }}"
+          body: |
+            Automated build of [v2rayNG](${{ env.UPSTREAM_REPO }}) for Android.
+
+            **Build info:**
+            - Upstream: `${{ env.UPSTREAM_REPO }}@${{ env.UPSTREAM_BRANCH }}`
+            - Built: $(date -u +'%Y-%m-%d %H:%M UTC')
+            - NDK: 27.0.12077973
+          files: ${{ github.workspace }}/output/*.apk
+          prerelease: false
